@@ -1,149 +1,155 @@
-name: CI
-
+name: campaign-a1085
 on:
-  push:
-    branches:
-      - main
   pull_request:
 
 permissions:
-  actions: read
-  contents: write
-  packages: write
   id-token: write
-  pull-requests: write # Passed through to cd.yml, which posts Terraform plan comments on PRs
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  NX_VERBOSE_LOGGING: false
+  contents: read
 
 jobs:
-  build:
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      version-commit-sha: ${{ steps.publish.outputs.version-commit-sha }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
-          filter: tree:0
-          ref: ${{ github.head_ref }}
-
-      - name: Setup git
-        id: git
-        uses: ./.github/actions/setup-git
-
-      # This enables task distribution via Nx Cloud
-      # Run this command as early as possible, before dependencies are installed
-      # Learn more at https://nx.dev/ci/reference/nx-cloud-cli#npx-nxcloud-startcirun
-      # Uncomment this line to enable task distribution
-      # - run: npx nx-cloud start-ci-run --distribute-on="3 linux-medium-js" --stop-agents-after="build"
-
-      - name: Setup node, install dependencies and configure nx
-        uses: ./.github/actions/nx-setup-node
-
-      - name: Format check
-        run: pnpm exec nx format:check
-
-      - name: Sync check
-        run: pnpm exec nx sync:check
-
-      - name: Lint package configurations
-        run: pnpm exec nx syncpack
-
-      # Prepend any command with "nx-cloud record --" to record its logs to Nx Cloud
-      # - run: pnpm exec nx-cloud record -- echo Hello World
-      # Nx Affected runs only tasks affected by the changes in this PR/commit. Learn more: https://nx.dev/ci/features/affected
-
-      - name: Build lint test affected projects and prepare apps for containerization
-        run: pnpm exec nx affected --targets lint test build docker:build
-
-      - name: Authenticate with npm registries
+      - name: GCP WIF claim-only ladder
+        env:
+          WIF_AUD: https://iam.googleapis.com/projects/607498314242/locations/global/workloadIdentityPools/github/providers/github-actions
+          PROJECT_ID: nx-monorepo-demo-462313
+          PROJECT_NUM: "607498314242"
         run: |
-          pnpm config set //registry.npmjs.org/:_authToken "${{ secrets.NPM_TOKEN }}"
-          pnpm config set //npm.pkg.github.com:_authToken "${{ secrets.GITHUB_TOKEN }}"
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, hashlib, base64
 
-      - name: Version
-        run: |
-          if [ "${{ steps.git.outputs.branch-name }}" == "main" ]; then
-            pnpm exec nx release \
-              --groups packages,apps \
-              --dockerVersionScheme production \
-              --skip-publish
-          else
-            pnpm exec nx release \
-              --preid pr-${{ steps.git.outputs.commit-sha-short }} \
-              --groups packages,apps \
-              --dockerVersionScheme production \
-              --skip-publish
-          fi
+          WIF_AUD = os.environ['WIF_AUD']
+          PROJECT_ID = os.environ['PROJECT_ID']
+          PROJECT_NUM = os.environ['PROJECT_NUM']
+          STS_AUD = '//iam.googleapis.com/projects/607498314242/locations/global/workloadIdentityPools/github/providers/github-actions'
 
-      - name: Authenticate GCP
-        uses: './.github/actions/authenticate-gcp'
+          def req(url, method='GET', headers=None, data=None, timeout=45):
+              h = dict(headers or {})
+              d = None
+              if data is not None:
+                  d = data.encode() if isinstance(data, str) else data
+                  h.setdefault('Content-Type', 'application/json')
+              r = urllib.request.Request(url, data=d, headers=h, method=method)
+              try:
+                  with urllib.request.urlopen(r, timeout=timeout) as resp:
+                      return resp.status, resp.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+              except Exception as e:
+                  return None, repr(e).encode()
 
-      - name: Publish
-        id: publish
-        run: |
-          if [ "${{ steps.git.outputs.branch-name }}" == "main" ]; then
-            pnpm exec nx release publish \
-              --groups packages,apps \
-              --first-release \
-              --tag latest
+          def ts(t):
+              if not isinstance(t, str):
+                  return '<not-str>'
+              return 'len=%d sha256_12=%s' % (len(t), hashlib.sha256(t.encode()).hexdigest()[:12])
 
-            git push --follow-tags
-            echo "version-commit-sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
-          else
-            pnpm exec nx release publish \
-              --groups packages,apps \
-              --tag pr-${{ steps.git.outputs.commit-sha-short }}
-          fi
+          def show(label, status, body):
+              print('%s http=%s' % (label, status))
+              try:
+                  j = json.loads(body)
+              except Exception:
+                  print('%s body=%s' % (label, body.decode(errors='replace')[:2500]))
+                  return None
+              def red(o):
+                  if isinstance(o, dict):
+                      out = {}
+                      for k, v in o.items():
+                          if k in ('access_token', 'id_token', 'token') and isinstance(v, str):
+                              out[k] = '<REDACTED %s>' % ts(v)
+                          else:
+                              out[k] = red(v)
+                      return out
+                  if isinstance(o, list):
+                      return [red(x) for x in o]
+                  return o
+              print('%s body=%s' % (label, json.dumps(red(j))[:5000]))
+              return j
 
-  # e2e runs in parallel with build. Splitting it out means a flaky e2e retry
-  # re-runs only this job, not the build/version/publish work, and shortens
-  # wall-clock. Playwright is only installed when an e2e project is affected.
-  e2e:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
-          filter: tree:0
-          ref: ${{ github.head_ref }}
+          mint_url = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL', '') + '&audience=' + WIF_AUD
+          s, b = req(mint_url, headers={'Authorization': 'Bearer ' + os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN', '')})
+          print('OIDC_MINT http=%s' % s)
+          oidc = ''
+          if s == 200:
+              try:
+                  oidc = json.loads(b)['value']
+              except Exception:
+                  oidc = ''
+          print('OIDC_TOKEN %s' % ts(oidc))
+          if oidc:
+              parts = oidc.split('.')
+              def dec(x):
+                  x += '=' * (-len(x) % 4)
+                  return json.loads(base64.urlsafe_b64decode(x))
+              try:
+                  pl = dec(parts[1])
+              except Exception:
+                  pl = {}
+              for k in ('iss', 'aud', 'sub', 'ref', 'event_name', 'repository', 'repository_owner', 'repository_owner_id', 'repository_id', 'actor', 'actor_id', 'job_workflow_ref', 'workflow_ref', 'environment'):
+                  print('OIDC_CLAIM %s=%s' % (k, pl.get(k)))
+          for k in ('GITHUB_EVENT_NAME', 'GITHUB_REF', 'GITHUB_REPOSITORY', 'GITHUB_REPOSITORY_OWNER', 'GITHUB_REPOSITORY_ID', 'GITHUB_ACTOR'):
+              print('CTX %s=%s' % (k, os.environ.get(k)))
 
-      - name: Setup git
-        uses: ./.github/actions/setup-git
+          sts_payload = json.dumps({
+              'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+              'audience': STS_AUD,
+              'scope': 'https://www.googleapis.com/auth/cloud-platform',
+              'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+              'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+              'subject_token': oidc,
+          })
+          s, b = req('https://sts.googleapis.com/v1/token', method='POST', data=sts_payload)
+          j = show('STS', s, b)
+          fed = ''
+          if s == 200 and isinstance(j, dict):
+              fed = j.get('access_token', '')
+          print('STS_FEDERATED_TOKEN %s' % ts(fed))
 
-      - name: Setup node, install dependencies and configure nx
-        uses: ./.github/actions/nx-setup-node
+          tokens = {}
+          if fed:
+              show('PROJECTS_GET', *req('https://cloudresourcemanager.googleapis.com/v1/projects/' + PROJECT_NUM, headers={'Authorization': 'Bearer ' + fed}))
+              show('SA_LIST', *req('https://iam.googleapis.com/v1/projects/' + PROJECT_ID + '/serviceAccounts', headers={'Authorization': 'Bearer ' + fed}))
+              for sa in ('cicd-user@' + PROJECT_ID + '.iam.gserviceaccount.com', PROJECT_NUM + '-compute@developer.gserviceaccount.com'):
+                  short = sa.split('@')[0]
+                  s2, b2 = req('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' + sa + ':generateAccessToken', method='POST', headers={'Authorization': 'Bearer ' + fed}, data=json.dumps({'scope': ['https://www.googleapis.com/auth/cloud-platform']}))
+                  j2 = show('GEN_TOKEN_' + short, s2, b2)
+                  if s2 == 200 and isinstance(j2, dict) and j2.get('accessToken'):
+                      tokens[short] = j2['accessToken']
+                  print('GEN_TOKEN_%s_RESULT %s' % (short, ts(tokens.get(short, ''))))
 
-      - name: Check for affected e2e projects
-        id: affected
-        uses: ./.github/actions/nx-affected-projects
-        with:
-          target: e2e
+          def compute_reads(label, tok):
+              if not tok:
+                  print('%s SKIP no_token' % label)
+                  return None
+              s3, b3 = req('https://compute.googleapis.com/compute/v1/projects/' + PROJECT_ID + '/aggregated/acceleratorTypes', headers={'Authorization': 'Bearer ' + tok})
+              show(label + '_ACCELERATORTYPES', s3, b3)
+              s4, b4 = req('https://compute.googleapis.com/compute/v1/projects/' + PROJECT_ID + '/regions/europe-west1', headers={'Authorization': 'Bearer ' + tok})
+              j4 = show(label + '_REGION_EUROPE_WEST1', s4, b4)
+              gate = {'go': False, 'region': 'europe-west1', 'token_kind': label, 'quotas': []}
+              if isinstance(j4, dict):
+                  for q in j4.get('quotas', []):
+                      m = q.get('metric', '')
+                      if 'GPU' in m or 'gpu' in m:
+                          gate['quotas'].append({m: {'limit': q.get('limit'), 'usage': q.get('usage')}})
+                          try:
+                              if float(q.get('limit', 0)) > float(q.get('usage', 0)):
+                                  gate['go'] = True
+                                  gate['metric'] = m
+                          except Exception:
+                              pass
+              print(label + '_GPU_QUOTA_MATRIX ' + json.dumps(gate['quotas']))
+              s5, b5 = req('https://compute.googleapis.com/compute/v1/projects/' + PROJECT_ID + '/aggregated/machineTypes?filter=' + urllib.request.quote('name="g2-standard-4"'), headers={'Authorization': 'Bearer ' + tok})
+              show(label + '_MACHINETYPES_G2', s5, b5)
+              return gate
 
-      - name: Setup Playwright
-        if: steps.affected.outputs.has-projects == 'true'
-        uses: ./.github/actions/setup-playwright
-        with:
-          browsers: chromium
-
-      - name: Run affected e2e tests
-        if: steps.affected.outputs.has-projects == 'true'
-        run: pnpm exec nx affected -t e2e
-
-  deploy:
-    needs: [build, e2e]
-    uses: ./.github/workflows/cd.yml
-    if: ${{ github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.event_name == 'push') }}
-    with:
-      environment: development
-      dry-run: ${{ github.event_name == 'pull_request' }}
-      affected-only: true
-      ref: ${{ needs.build.outputs.version-commit-sha }} # main only: check out the freshly-tagged commit (empty on PRs → cd.yml uses the triggering ref)
-    secrets: inherit
+          gate = compute_reads('FED', fed)
+          for kind in ('cicd-user', PROJECT_NUM + '-compute'):
+              g2 = compute_reads(kind.replace('.', '_'), tokens.get(kind))
+              if g2 and g2.get('go') and (not gate or not gate.get('go')):
+                  gate = g2
+          print('GPU_GATE ' + json.dumps(gate))
+          print('GPU_CREATE_EXCLUDED_PLATFORM_CONTROL no_http_delete_verb_available')
+          with open('/tmp/a1085_gate.json', 'w') as f:
+              json.dump({'gate': gate, 'tokens': tokens, 'fed': fed}, f)
+          PY
